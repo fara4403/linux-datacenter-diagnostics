@@ -150,14 +150,19 @@ if have journalctl; then
 else
   LOG="$(dmesg 2>/dev/null || true)"
 fi
-printf 'Abort-related lines: '
-printf '%s\n' "$LOG" | grep -iEc 'abort command|aborting command|abort_isp|ISP abort|task abort' || true
-printf 'Timeout-related lines: '
-printf '%s\n' "$LOG" | grep -iEc 'timed out|timeout|DID_TIME_OUT' || true
-printf 'Link / remote-port events: '
-printf '%s\n' "$LOG" | grep -iEc 'link down|link up|LOOP DOWN|rport.*(delete|block|online)|FPIN|RSCN' || true
-printf 'PCI / adapter disconnect events: '
-printf '%s\n' "$LOG" | grep -iEc 'PCI/Register disconnect|PCIe Bus Error|AER|adapter.*(reset|failed|offline)' || true
+# Counts are line counts, not unique incidents. One incident may emit several lines.
+ABORT_COUNT="$(printf '%s\\n' "$LOG" | grep -iEc 'abort command|aborting command|abort_isp|ISP abort|task abort' || true)"
+TIMEOUT_COUNT="$(printf '%s\\n' "$LOG" | grep -iEc 'timed out|timeout|DID_TIME_OUT' || true)"
+LINK_EVENT_COUNT="$(printf '%s\\n' "$LOG" | grep -iEc 'link down|link up|LOOP DOWN|rport.*(delete|block|online)|FPIN|RSCN' || true)"
+PCI_EVENT_COUNT="$(printf '%s\\n' "$LOG" | grep -iEc 'PCI/Register disconnect|PCIe Bus Error|AER|adapter.*(reset|failed|offline)' || true)"
+ABORT_FAILURE_COUNT="$(printf '%s\\n' "$LOG" | grep -iEc 'abort.*(fail|failure|timeout)|failed.*abort|abort command.*timed out' || true)"
+ISP_RESET_COUNT="$(printf '%s\\n' "$LOG" | grep -iEc 'abort_isp|ISP abort|adapter.*(reset|offline)' || true)"
+printf 'Abort-related lines: %s\\n' "$ABORT_COUNT"
+printf 'Timeout-related lines: %s\\n' "$TIMEOUT_COUNT"
+printf 'Link / remote-port events: %s\\n' "$LINK_EVENT_COUNT"
+printf 'PCI / adapter disconnect events: %s\\n' "$PCI_EVENT_COUNT"
+printf 'Abort failure / abort timeout lines: %s\\n' "$ABORT_FAILURE_COUNT"
+printf 'ISP abort / adapter reset lines: %s\\n' "$ISP_RESET_COUNT"
 unset LOG
 
 section "QLOGIC MODULE PARAMETERS"
@@ -198,6 +203,48 @@ cat <<'GUIDE'
 7. No matching kernel event does not prove the path is healthy; logs may have
    rotated, rate-limited, or been collected after the event.
 GUIDE
+
+section "SUMMARIZED RESULT / AUTOMATED CONCLUSION"
+printf 'Evidence window: last %s hours (kernel journal where available)\\n' "$HOURS"
+printf 'Abort lines=%s | Timeout lines=%s | Link/remote-port lines=%s | PCI/adapter lines=%s\\n' \
+  "$ABORT_COUNT" "$TIMEOUT_COUNT" "$LINK_EVENT_COUNT" "$PCI_EVENT_COUNT"
+printf 'Abort failure/timeout lines=%s | ISP abort/adapter reset lines=%s\\n' \
+  "$ABORT_FAILURE_COUNT" "$ISP_RESET_COUNT"
+echo
+echo "Assessment:"
+if [ "$PCI_EVENT_COUNT" -gt 0 ]; then
+  echo "  HIGH PRIORITY: PCIe/AER or adapter-disconnect indicators were found."
+  echo "  Correlate timestamps with HBA PCI function, server slot, firmware and OS hardware logs."
+elif [ "$ABORT_FAILURE_COUNT" -gt 0 ]; then
+  echo "  HIGH PRIORITY: abort failure or abort-timeout indicators were found."
+  echo "  Investigate HBA/driver recovery, firmware/mailbox messages, target response and fabric state."
+elif [ "$LINK_EVENT_COUNT" -gt 0 ]; then
+  echo "  INVESTIGATE FC PATH: link, remote-port, FPIN or RSCN indicators were found."
+  echo "  Correlate with switch port counters/logs, optics, target ports and array front-end logs."
+elif [ "$TIMEOUT_COUNT" -gt 0 ] && [ "$ABORT_COUNT" -gt 0 ]; then
+  echo "  I/O STALL / RECOVERY INDICATORS: timeouts and abort activity were both found."
+  echo "  Treat the timeout/stall as the initiating symptom; the abort may be SCSI error recovery."
+elif [ "$TIMEOUT_COUNT" -gt 0 ]; then
+  echo "  I/O TIMEOUT INDICATORS: timeouts were found without matching abort lines."
+  echo "  Investigate device response, path state, multipath transitions and storage latency."
+elif [ "$ABORT_COUNT" -gt 0 ] || [ "$ISP_RESET_COUNT" -gt 0 ]; then
+  echo "  ABORT / ADAPTER RECOVERY INDICATORS: abort-related messages were found."
+  echo "  Review the detailed log sequence to determine whether recovery succeeded and what preceded it."
+else
+  echo "  NO MATCHING ABORT/TIMEOUT/LINK/PCI INDICATORS in the collected log window."
+  echo "  This does not prove the HBA or SAN path is healthy; logs may be missing, rotated or rate-limited."
+fi
+echo
+echo "Conclusion limitation:"
+echo "  This is a rule-based evidence summary, not a confirmed root-cause diagnosis."
+echo "  Event counts are matching log-line counts, not unique incidents; correlate timestamps across host,"
+echo "  FC switches and storage arrays. Current sysfs counters are cumulative snapshots, not deltas."
+if [ "$(id -u)" -ne 0 ]; then
+  echo "  COLLECTION LIMITATION: not run as root; some evidence may be inaccessible."
+fi
+if ! have journalctl; then
+  echo "  COLLECTION LIMITATION: journalctl unavailable; dmesg ring-buffer coverage may be incomplete."
+fi
 
 section "COLLECTION COMPLETED"
 echo "Report: $OUT"
